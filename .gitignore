@@ -1,0 +1,23 @@
+# Gradle / Kotlin
+.gradle/
+.kotlin/
+build/
+app/build/
+local.properties
+.cxx/
+
+# 本机下载缓存 / 车机日志（私有数据不入库）
+_build/
+log/
+
+# hev 源码树内的编译产物
+app/src/main/cpp/hev/obj/
+app/src/main/cpp/hev/libs/
+
+# APK 产物走 GitHub Release，不入库
+*.apk
+
+# IDE
+.idea/
+*.iml
+.vscode/
