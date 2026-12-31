@@ -21,3 +21,7 @@ app/src/main/cpp/hev/libs/
 .idea/
 *.iml
 .vscode/
+
+# taste-skill 的工作文件
+taste-skill/
+.taste-skill/

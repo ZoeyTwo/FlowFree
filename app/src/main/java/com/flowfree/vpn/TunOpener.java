@@ -12,6 +12,9 @@ import android.os.ParcelFileDescriptor;
 public final class TunOpener {
     private TunOpener() {}
 
+    /** 上次 open() 的捕获报告：成功/失败清单，供 UI 显示 */
+    public static volatile String lastReport = "";
+
     /**
      * @param packages per-app 白名单；空则捕获全部
      * @return TUN fd（detach 后的），失败抛异常
@@ -26,12 +29,24 @@ public final class TunOpener {
         b.addAddress(addr, 24);
         b.addDnsServer(dns);
         b.addRoute("0.0.0.0", 0);
+        StringBuilder ok = new StringBuilder();
+        StringBuilder fail = new StringBuilder();
         if (packages != null) {
             for (String pkg : packages) {
-                try { b.addAllowedApplication(pkg); }
-                catch (Exception e) { /* 包不存在则跳过 */ }
+                try {
+                    b.addAllowedApplication(pkg);
+                    if (ok.length() > 0) ok.append(", ");
+                    ok.append(pkg);
+                } catch (Exception e) {
+                    if (fail.length() > 0) fail.append(", ");
+                    fail.append(pkg);
+                }
             }
+        } else {
+            ok.append("(全部应用)");
         }
+        lastReport = "VPN捕获成功[" + ok + "]" +
+            (fail.length() > 0 ? " 失败[" + fail + "]←这些应用不走代理" : "");
         b.setUnderlyingNetworks(new Network[]{upstream});
         ParcelFileDescriptor tun = b.establish();
         if (tun == null) throw new IllegalStateException("establish() returned null");

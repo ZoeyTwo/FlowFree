@@ -27,11 +27,14 @@ class FlowVpnService : VpnService() {
         const val TAG = "FlowVpnService"
         const val ACTION_START = "com.flowfree.START"
         const val ACTION_STOP = "com.flowfree.STOP"
+        const val ACTION_QUERY = "com.flowfree.QUERY"   // UI 进程询问运行状态
         const val EXTRA_PACKAGES = "extra_packages"
         const val EXTRA_IFACE = "extra_iface"   // 基础流量通道名
         const val CHANNEL_ID = "flowfree_fg"
 
         @Volatile var isRunning = false
+            private set
+        @Volatile var isStopping = false
             private set
         var instance: FlowVpnService? = null
             private set
@@ -62,8 +65,24 @@ class FlowVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_START -> startVpn(intent)
-            ACTION_STOP -> stopVpn()
+            ACTION_START -> {
+                // startForegroundService 必须立刻 startForeground，否则 5 秒超时直接杀进程
+                //（这就是"第一次正常、之后再点必闪退"的原因：isRunning 早退路径漏了它）
+                startForeground(1, buildNotification())
+                if (isRunning) broadcastState(true) else startVpn(intent)
+            }
+            ACTION_STOP -> {
+                if (isRunning) {
+                    stopVpn()
+                } else {
+                    runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                    stopSelf()
+                }
+            }
+            ACTION_QUERY -> {
+                // UI 进程问状态（跨进程，静态变量不可见，只能广播回来）
+                broadcastState(isRunning)
+            }
         }
         return START_NOT_STICKY
     }
@@ -71,44 +90,61 @@ class FlowVpnService : VpnService() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun startVpn(intent: Intent) {
+        // 上一次的 hev 原生引擎若还没退干净，再进 main_from_str 会 SIGSEGV 杀进程。
+        // 停止中 → 拒绝本次启动（startForeground 已在 onStartCommand 调过，安全返回）
+        if (isStopping) {
+            broadcastLog("上一次会话还在清理中，请等 2~3 秒再启动")
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            stopSelf()
+            return
+        }
         if (isRunning) return
         val packages = intent.getStringArrayExtra(EXTRA_PACKAGES)?.toSet()
             ?: selectedPackages(this)
-        val ifaceName = intent.getStringExtra(EXTRA_IFACE) ?: savedIface(this)
+        val freeIface = intent.getStringExtra(EXTRA_IFACE) ?: savedIface(this) ?: "eth1.2"
 
-        if (ifaceName.isNullOrEmpty()) {
-            FileLog.e(TAG, "no probed iface; run probe first")
-            stopSelf()
-            return
-        }
-
-        // 重新拿到探测时记录的 Network（按 iface 名匹配即可——深蓝计费通道是 ETHERNET VLAN 形态）
         val cm = getSystemService(android.net.ConnectivityManager::class.java)
-        val net = cm.allNetworks.firstOrNull { n ->
-            cm.getLinkProperties(n)?.interfaceName == ifaceName
+        // 免费通道：用户选择（默认 eth1.2，基础流量）
+        val freeNet = cm.allNetworks.firstOrNull {
+            cm.getLinkProperties(it)?.interfaceName == freeIface
         }
-        if (net == null) {
-            FileLog.e(TAG, "iface $ifaceName not found among networks")
+        if (freeNet == null) {
+            FileLog.e(TAG, "free iface $freeIface not found among networks")
             stopSelf()
             return
         }
-        upstreamNetwork = net
-
-        startForeground(1, buildNotification())
+        // 娱乐通道（DNS/兜底）：eth1.21，找不到就用当前默认网络
+        val paidNet = cm.allNetworks.firstOrNull {
+            cm.getLinkProperties(it)?.interfaceName == "eth1.21"
+        } ?: cm.activeNetwork
+        if (paidNet == null) {
+            FileLog.e(TAG, "no paid network (eth1.21) found")
+            stopSelf()
+            return
+        }
+        upstreamNetwork = paidNet
         instance = this
         isRunning = true
 
-        // 1) 启动绑定基础通道的 SOCKS5；连接事件实时转给 UI
-        socksServer = BoundSocks5Server(this, net, 1080) { line ->
+        // 1) 双通道 SOCKS5：免费优先、娱乐兜底、DNS走娱乐
+        socksServer = BoundSocks5Server(this, freeNet, paidNet, 1080) { line ->
             broadcastLog(line)
         }.also { it.start() }
 
         // 2) 建 TUN（Java helper：Kotlin 2.3 下 inner-class Builder 构造受限）
+        // v3.4 关键修正：underlying 网络传「免费通道」——娱乐通道流量耗尽后
+        // 运营商把它整个关闭，Android 会因 underlying 不可用而判定 VPN 无效，
+        // 应用根本不把流量交给 VPN（表现为：代理零日志、应用全部直连失败）。
+        // SOCKS5 上游 socket 都是自己 bindSocket 指定通道的，TUN underlying
+        // 传哪个都不影响出网方向，只影响系统对该 VPN 的可用性判定。
         val fd = try {
-            TunOpener.open(this, "FlowFree", 8500, "26.26.26.1", "26.26.26.2", net,
+            val f = TunOpener.open(this, "FlowFree", 8500, "26.26.26.1", "26.26.26.2", freeNet,
                 packages.toTypedArray())
+            broadcastLog(TunOpener.lastReport)
+            f
         } catch (e: Exception) {
             FileLog.e(TAG, "establish failed", e)
+            broadcastLog("✘ TUN 建立失败: ${e.message}")
             isRunning = false
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -125,18 +161,43 @@ class FlowVpnService : VpnService() {
         }
         tunnelThread = Thread { runTunnel(fd, packages) }.apply { isDaemon = false; start() }
 
-        FileLog.i(TAG, "VPN started: iface=$ifaceName apps=${packages.size}")
-        broadcastLog("代理已启动 → $ifaceName")
+        FileLog.i(TAG, "VPN started: free=$freeIface paid=eth1.21 apps=${packages.size}")
+        broadcastLog("免流代理已启动 → 免费通道 $freeIface（TUN underlying）")
+        broadcastLog("捕获应用(${packages.size}): ${packages.take(5).joinToString(", ")}" +
+            if (packages.size > 5) " 等" else "")
         broadcastState(true)
 
-        // 流量统计轮询（1s），广播给 UI 显示本次会话字节量
+        // TUN 吞吐探针：hev 统计 10 秒零变化则给出明确诊断日志
+        var lastTunTotal = 0L
+        var idleTicks = 0
+
+        // 流量统计轮询（1s）：hev 隧道总字节 + SOCKS5 免/计分流字节；每10条出一次心跳日志
         statsThread = Thread {
+            var tick = 0
             while (isRunning) {
                 try {
-                    val s = tunnelStats() ?: break
+                    val s = tunnelStats()
+                    val socks = socksServer
                     val i = Intent("com.flowfree.STATE").setPackage(packageName)
-                        .putExtra("txBytes", s[0]).putExtra("rxBytes", s[1])
+                        .putExtra("txBytes", s?.get(0) ?: 0).putExtra("rxBytes", s?.get(1) ?: 0)
+                        .putExtra("freeBytes", socks?.freeTraffic ?: 0)
+                        .putExtra("paidBytes", socks?.paidTraffic ?: 0)
                     sendBroadcast(i)
+                    // TUN 吞吐探针：应用流量没进 VPN 时用户能立刻看到诊断而不是死寂
+                    val tunTotal = (s?.get(0) ?: 0) + (s?.get(1) ?: 0)
+                    if (tunTotal == lastTunTotal) {
+                        if (++idleTicks == 10) broadcastLog(
+                            "⚠ TUN 已 10 秒零流量：应用流量没有进入 VPN。" +
+                            "请确认勾选了应用（点「选择走代理的应用」全选）")
+                    } else {
+                        idleTicks = 0
+                        lastTunTotal = tunTotal
+                    }
+                    if (++tick % 10 == 1 && socks != null) {
+                        broadcastLog("心跳: 累计连接=${socks.stats} " +
+                            "免费↓${socks.freeTraffic / 1024}KB hev↑${(s?.get(0) ?: 0) / 1024}KB " +
+                            "↓${(s?.get(1) ?: 0) / 1024}KB")
+                    }
                 } catch (_: Exception) {}
                 try { Thread.sleep(1000) } catch (_: InterruptedException) { break }
             }
@@ -144,12 +205,21 @@ class FlowVpnService : VpnService() {
     }
 
     private fun stopVpn() {
-        if (!isRunning) return
+        if (!isRunning || isStopping) return
+        isStopping = true
         isRunning = false
-        // 后台线程做耗时清理，避免主线程 ANR
+        // 立刻广播（UI 马上更新按钮状态），清理放后台
+        broadcastState(false)
+        FileLog.i(TAG, "stop requested")
         Thread {
             runCatching { stopTunnel() }   // 让 hev 主循环退出
-            tunnelThread?.join(3000)
+            // 等 hev 原生线程真正退出（上限 5s）
+            tunnelThread?.let { t ->
+                var waited = 0
+                while (t.isAlive && waited < 5_000) {
+                    t.join(100); waited += 100
+                }
+            }
             tunnelThread = null
             statsThread?.interrupt()
             statsThread = null
@@ -159,8 +229,12 @@ class FlowVpnService : VpnService() {
             instance = null
             runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
             runCatching { stopSelf() }
-            broadcastState(false)
-            FileLog.i(TAG, "VPN stopped")
+            isStopping = false
+            FileLog.i(TAG, "VPN stopped cleanly, killing tunnel process")
+            // 结构性防闪退：杀掉 :tunnel 进程保证下次启动零残留。
+            // 必须在最后一步（stopSelf 之后），进程消失前广播已发出。
+            Thread.sleep(300)   // 给广播留出投递时间
+            android.os.Process.killProcess(android.os.Process.myPid())
         }.start()
     }
 

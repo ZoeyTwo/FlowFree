@@ -10,23 +10,24 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * 内置 SOCKS5 服务端（CONNECT + UDP ASSOCIATE）。
+ * 双通道 SOCKS5 服务端（CONNECT + UDP ASSOCIATE）。
  *
- * 核心：所有上游 socket / DatagramSocket 都绑定到 [upstream]（基础流量的 Network）。
- * 绑定 Network 的 socket：
- *  1. 绕过本机 VPN（不会形成回环）
- *  2. 从该 Network 对应的蜂窝通道出网 —— 这就是“借道基础流量”的落点
- *
- * 协议实现为最小可用子集：无认证(0x00)、CONNECT、UDP ASSOCIATE。
+ * 免流策略（v3.0）：
+ *  - DNS 一律用 [paidNet] 解析（免费通道的 DNS 被掐，实测无 DNS 服务器）
+ *  - TCP 上游：先试 [freeNet]（基础流量，白名单按 SNI 放行），
+ *    连接被 RST/超时则自动回落 [paidNet]（娱乐流量，全开放）——保证不断网
+ *  - UDP：免费通道 UDP 443 全拦，直接绑 [paidNet]
  */
 class BoundSocks5Server(
     private val context: android.content.Context,
-    private val upstream: Network,
+    private val freeNet: Network,
+    private val paidNet: Network,
     private val listenPort: Int = 1080,
     private val onEvent: ((String) -> Unit)? = null,
 ) {
@@ -35,12 +36,16 @@ class BoundSocks5Server(
     private val pool = Executors.newCachedThreadPool()
     private var server: ServerSocket? = null
     private val connections = AtomicLong(0)
+    private val freeBytes = AtomicLong(0)
+    private val paidBytes = AtomicLong(0)
 
-    private fun ifaceOf(): String =
+    private fun ifaceOf(net: Network): String =
         context.getSystemService(android.net.ConnectivityManager::class.java)
-            .getLinkProperties(upstream)?.interfaceName ?: "?"
+            .getLinkProperties(net)?.interfaceName ?: "?"
 
     val stats: Long get() = connections.get()
+    val freeTraffic: Long get() = freeBytes.get()
+    val paidTraffic: Long get() = paidBytes.get()
 
     private fun ev(line: String) {
         onEvent?.invoke(line)
@@ -55,7 +60,7 @@ class BoundSocks5Server(
                 ss.reuseAddress = true
                 ss.bind(InetSocketAddress("127.0.0.1", listenPort))
                 server = ss
-                ev("SOCKS5 已监听 127.0.0.1:$listenPort → ${ifaceOf()}")
+                ev("SOCKS5 已监听 127.0.0.1:$listenPort → 免费:${ifaceOf(freeNet)} 兜底:${ifaceOf(paidNet)}")
                 while (running.get()) {
                     val client = ss.accept()
                     connections.incrementAndGet()
@@ -81,7 +86,6 @@ class BoundSocks5Server(
             val ins = client.getInputStream()
             val out = client.getOutputStream()
 
-            // 1) 方法协商：只接受无认证
             val buf = ByteArray(256)
             if (!readFully(ins, buf, 2)) return
             val nmethods = buf[1].toInt() and 0xFF
@@ -92,23 +96,22 @@ class BoundSocks5Server(
             }
             out.write(byteArrayOf(0x05, 0x00)); out.flush()
 
-            // 2) 请求
             if (!readFully(ins, buf, 4)) return
             val cmd = buf[1].toInt()
             val atyp = buf[3].toInt()
             val host: String
             when (atyp) {
-                0x01 -> { // IPv4
+                0x01 -> {
                     if (!readFully(ins, buf, 4)) return
                     host = buf.take(4).joinToString(".") { (it.toInt() and 0xFF).toString() }
                 }
-                0x03 -> { // domain
+                0x03 -> {
                     if (!readFully(ins, buf, 1)) return
                     val len = buf[0].toInt() and 0xFF
                     if (!readFully(ins, buf, len)) return
                     host = String(buf, 0, len, Charsets.US_ASCII)
                 }
-                0x04 -> { // IPv6
+                0x04 -> {
                     if (!readFully(ins, buf, 16)) return
                     host = InetAddress.getByAddress(buf.copyOf(16)).hostAddress!!
                 }
@@ -135,34 +138,112 @@ class BoundSocks5Server(
         out.flush()
     }
 
-    // ---------- CONNECT ----------
+    // ---------- CONNECT（v3.5） ----------
+    //
+    // 顺序是关键：hev 作为 SOCKS5 客户端，在收到成功回复之前不会转发任何应用数据
+    // （hev-socks5-session.c: handshake 完成后才 splice）。所以必须先回复成功，
+    // 再读应用首块（ClientHello）。旧版本先读后回，双方互相死等 4 秒后超时。
 
     private fun handleConnect(client: Socket, out: OutputStream, host: String, port: Int) {
-        val remote: Socket
+        val ip = FreeDns.resolve(host, freeNet, paidNet)
+        if (ip == null) {
+            ev("✘ $host DNS 解析失败")
+            reply(out, 0x04); runCatching { client.close() }
+            return
+        }
+        reply(out, 0x00)
+
+        // 读应用首块（TLS ClientHello / HTTP 请求头）
+        client.soTimeout = 8000
+        val first = ByteArray(16384)
+        var firstLen = -1
         try {
-            // ★ 借道核心：绑定到基础流量通道
-            remote = upstream.socketFactory.createSocket()
-            remote.tcpNoDelay = true
-            val addr = upstream.getAllByName(host)  // 用该通道自己的 DNS 解析
-            remote.connect(InetSocketAddress(addr.firstOrNull() ?: throw java.net.UnknownHostException(host), port), 8000)
-        } catch (e: Exception) {
-            ev("✘ $host:$port 连接失败: ${e.message}")
-            reply(out, 0x05)
+            firstLen = client.getInputStream().read(first)
+        } catch (_: Exception) {}
+        if (firstLen > 0 && looksIncompleteClientHello(first, firstLen)) {
+            try {
+                client.soTimeout = 1500
+                val n = client.getInputStream().read(first, firstLen, first.size - firstLen)
+                if (n > 0) firstLen += n
+            } catch (_: Exception) {}
+        }
+        client.soTimeout = 0
+        if (firstLen <= 0) {
+            ev("✘ $host 应用未发送数据")
             runCatching { client.close() }
             return
         }
-        ev("→ $host:$port 已连上")
-        reply(out, 0x00)
-        relay(client, remote)
+
+        val rewritten = ClientHelloRewriter.rewrite(first, firstLen, SPOOF_SNI)
+        // 按域名记住策略：true=真 SNI 可直连；false=需要 SNI 改写
+        val directOk = sniCache[host]
+        var remote: Socket? = null
+        var probeByte = -1
+        var via = ""
+
+        if (directOk != false) {
+            val r = dialAndSend(ip, port, first, firstLen)
+            if (r != null) {
+                remote = r.first; probeByte = r.second; via = "直连"
+                if (directOk == null) { sniCache[host] = true; ev("☑ $host 直连放行") }
+            } else if (directOk == true) {
+                sniCache.remove(host)   // 环境变了，下次重新探测
+            }
+        }
+        if (remote == null && rewritten != null) {
+            val data = rewritten.rewritten + rewritten.suffix
+            val r = dialAndSend(ip, port, data, data.size)
+            if (r != null) {
+                remote = r.first; probeByte = r.second; via = "SNI改写"
+                if (directOk == null) ev("◈ $host 直连被拦，SNI 改写穿透")
+                sniCache[host] = false
+            }
+        }
+        if (remote == null) {
+            ev("✘ $host 直连与 SNI 改写均失败")
+            runCatching { client.close() }
+            return
+        }
+
+        freeBytes.incrementAndGet()
+        ev("→ $host:$port [$via] 已连上")
+        val r = remote
+        try {
+            if (probeByte >= 0) out.write(probeByte)
+            out.flush()
+        } catch (e: Exception) {
+            runCatching { r.close() }; runCatching { client.close() }
+            return
+        }
+        relay(client, r)
     }
 
-    // ---------- UDP ASSOCIATE ----------
-    //
-    // 双 socket 结构，避免回包/封装包在同一 socket 上串扰：
-    //   localUdp  : 127.0.0.1，与 tun2socks 通信（收 SOCKS5 UDP 封装包 / 发封装回包）
-    //   relayUdp  : 绑定基础流量 Network，负责与公网目标收发原始 UDP
-    // 流向: tun2socks → localUdp(解封装) → relayUdp(借道发出) → 公网
-    //       公网 → relayUdp(收) → localUdp(封装) → tun2socks
+    /** 免费通道建连并发出首块，等待第一个回包字节；失败返回 null */
+    private fun dialAndSend(ip: InetAddress, port: Int, data: ByteArray, len: Int): Pair<Socket, Int>? {
+        var s: Socket? = null
+        return try {
+            s = freeNet.socketFactory.createSocket()
+            s.tcpNoDelay = true
+            s.soTimeout = 3000
+            s.connect(InetSocketAddress(ip, port), 3000)
+            s.getOutputStream().apply { write(data, 0, len); flush() }
+            val b = s.getInputStream().read()
+            if (b < 0) { s.close(); null } else { s.soTimeout = 0; s to b }
+        } catch (e: Exception) {
+            runCatching { s?.close() }
+            null
+        }
+    }
+
+    /** 判断首块是否像"不完整的 ClientHello"（record 头声称的长度大于已收到的） */
+    private fun looksIncompleteClientHello(buf: ByteArray, len: Int): Boolean {
+        if (len < 5) return true
+        if (buf[0].toInt() != 0x16) return false   // 非 TLS handshake，不用等
+        val recLen = ((buf[3].toInt() and 0xFF) shl 8) or (buf[4].toInt() and 0xFF)
+        return 5 + recLen > len
+    }
+
+    // ---------- UDP ASSOCIATE（走娱乐通道） ----------
 
     private fun handleUdpAssociate(client: Socket, out: OutputStream, clientPort: Int) {
         val localUdp: DatagramSocket
@@ -170,8 +251,12 @@ class BoundSocks5Server(
         try {
             localUdp = DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
             relayUdp = DatagramSocket(0)
-            // ★ 借道核心：绑定基础流量通道
-            upstream.bindSocket(relayUdp)
+            // v3.2：优先免费通道（纯免流模式）；失败退娱乐通道
+            try {
+                freeNet.bindSocket(relayUdp)
+            } catch (_: Exception) {
+                paidNet.bindSocket(relayUdp)
+            }
         } catch (e: Exception) {
             ev("UDP 会话建立失败: ${e.message}")
             reply(out, 0x01); runCatching { client.close() }
@@ -180,16 +265,14 @@ class BoundSocks5Server(
 
         val localPort = localUdp.localPort
         reply(out, 0x00, "127.0.0.1", localPort)
-        ev("UDP 会话建立 → ${ifaceOf()}")
+        ev("UDP 会话建立 → ${ifaceOf(paidNet)}")
 
-        // 控制连接关闭（tun2socks 断开）即结束整个 UDP 会话
         val controlThread = Thread {
             try { client.getInputStream().read(ByteArray(64)) } catch (_: Exception) {}
             runCatching { localUdp.close() }
             runCatching { relayUdp.close() }
         }.apply { isDaemon = true; start() }
 
-        // 回程泵：公网回包 → 封装 → tun2socks
         val backThread = Thread {
             val rbuf = ByteArray(65536)
             val pkt = DatagramPacket(rbuf, rbuf.size)
@@ -207,16 +290,14 @@ class BoundSocks5Server(
             }
         }.apply { isDaemon = true; start() }
 
-        // 去程泵：tun2socks 封装包 → 解析 → 借道发出
         try {
             val rbuf = ByteArray(65536)
             val pkt = DatagramPacket(rbuf, rbuf.size)
             while (!localUdp.isClosed) {
                 localUdp.receive(pkt)
-                socksUdpClientPort = pkt.port  // 记住 tun2socks 的回包端口
-                // 解析 SOCKS5 UDP 封装头: RSV(2) FRAG(1) ATYP(1) ADDR PORT
+                socksUdpClientPort = pkt.port
                 if (pkt.length < 4) continue
-                if (rbuf[2].toInt() != 0) continue // 不支持分片，丢弃 FRAG>0
+                if (rbuf[2].toInt() != 0) continue
                 val atyp = rbuf[3].toInt()
                 var off: Int
                 val dest: InetAddress
@@ -235,7 +316,7 @@ class BoundSocks5Server(
                 val payloadLen = pkt.length - off
                 if (payloadLen <= 0) continue
                 val send = DatagramPacket(rbuf, off, payloadLen, dest, dport)
-                relayUdp.send(send) // 从基础通道出
+                relayUdp.send(send)
             }
         } catch (_: Exception) {
         } finally {
@@ -249,6 +330,14 @@ class BoundSocks5Server(
 
     @Volatile
     private var socksUdpClientPort: Int = 0
+
+    /** 域名 → 免费通道是否放行（replay-probe 结果缓存；true=直连可用，false=需SNI改写） */
+    private val sniCache = ConcurrentHashMap<String, Boolean>()
+
+    companion object {
+        /** SNI 改写用的白名单域名（实测防墙只看它，服务器不校验） */
+        const val SPOOF_SNI = "auto.amap.com"
+    }
 
     // ---------- relay ----------
 

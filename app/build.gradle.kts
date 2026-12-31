@@ -10,8 +10,8 @@ android {
         applicationId = "com.flowfree"
         minSdk = 28
         targetSdk = 30
-        versionCode = 5
-        versionName = "1.4.1"
+        versionCode = 21
+        versionName = "3.6"
         ndkVersion = "27.2.12479018"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
@@ -49,4 +49,5 @@ kotlin {
 
 dependencies {
     implementation("androidx.core:core:1.18.0")
+    testImplementation("junit:junit:4.13.2")
 }
